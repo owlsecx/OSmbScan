@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OSmbScan
+Comment=SMB / NetBIOS exposure scanner — discover, negotiate, signing, null-session hints
+Exec=OSmbScan
+Icon=/usr/share/icons/Owl.png
+Terminal=true
+Categories=ORecon;
+Keywords=OSmbScan;owlsec;security;smb;netbios;windows;shares;recon;
+StartupNotify=true
