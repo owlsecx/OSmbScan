@@ -8,7 +8,7 @@ version = "1.0"
 description = "SMB / NetBIOS exposure scanner (pure stdlib, no exploitation) — threaded TCP discovery on 139/445, hand-built SMB1/SMB2 negotiate probes (dialects, signing, SMBv1, server GUID), NetBIOS UDP 137 node-status, anonymous/null-session hints, vulnerability hints with remediation, per-host reports and TXT/CSV/JSON export"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "GPL-3.0" }
+license = { text = "GPL-3.0-only" }
 authors = [{ name = "khaled.s.haddad" }]
 keywords = ["smb", "netbios", "cifs", "smbv1", "signing", "null-session", "scanner", "recon", "owlsec"]
 classifiers = [
