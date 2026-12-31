@@ -110,7 +110,8 @@ def parse_netbios_node_status(data: bytes) -> Dict[str, Any]:
             suffix = rdata[pos + 15]
             name_flags = struct.unpack_from(">H", rdata, pos + 16)[0]
             pos += 18
-            name = raw_name.decode("ascii", errors="replace").rstrip(" \x00")
+            name = "".join(c if c.isprintable() else "." for c in
+                           raw_name.decode("latin-1").rstrip(" \x00"))
             is_group = bool(name_flags & 0x8000)
             entry = {
                 "name": name,

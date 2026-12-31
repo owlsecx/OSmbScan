@@ -43,6 +43,15 @@ def check_tcp_port(host: str, port: int, timeout: float = 3.0) -> Tuple[int, str
             except OSError:
                 pass
 
+def finished(pool, jobs):
+    """Jobs as they finish; Ctrl+C drops those that have not started."""
+    try:
+        yield from cf.as_completed(jobs)
+    except BaseException:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+
+
 def discover_ports(host: str, ports: Sequence[int], timeout: float = 3.0,
                    threads: int = 32) -> Dict[int, str]:
     """Threaded TCP port check. Returns {port: state}."""
@@ -70,7 +79,6 @@ def discover_hosts(hosts: Sequence[str], ports: Sequence[int], timeout: float = 
     out: List[Dict[str, Any]] = []
     total = len(hosts)
     done = 0
-    lock = __import__("threading").Lock()
 
     def _one(h: str) -> Dict[str, Any]:
         port_map = discover_ports(h, ports, timeout=timeout, threads=min(8, len(ports) or 1))
@@ -82,10 +90,10 @@ def discover_hosts(hosts: Sequence[str], ports: Sequence[int], timeout: float = 
             "reachable": bool(open_ports),
         }
 
-    workers = max(1, min(int(threads), total or 1, 64))
+    workers = max(1, min(int(threads), total or 1))
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_one, h): h for h in hosts}
-        for fut in cf.as_completed(futs):
+        for fut in finished(ex, futs):
             try:
                 entry = fut.result()
             except Exception as e:
@@ -94,11 +102,10 @@ def discover_hosts(hosts: Sequence[str], ports: Sequence[int], timeout: float = 
                     "reachable": False, "error": str(e),
                 }
             out.append(entry)
-            with lock:
-                done += 1
-                if live and (done % 5 == 0 or done == total):
-                    sys.stdout.write("\r" + progress_bar(done, total, label=f"{done}/{total} hosts"))
-                    sys.stdout.flush()
+            done += 1
+            if live and (done % 5 == 0 or done == total):
+                sys.stdout.write("\r" + progress_bar(done, total, label=f"{done}/{total} hosts"))
+                sys.stdout.flush()
     if live and total:
         print()
     out.sort(key=lambda e: tuple(int(x) for x in e["host"].split(".")))

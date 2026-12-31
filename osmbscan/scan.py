@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from .analyze import analyze_host
 from .config import CONFIG
-from .discovery import discover_ports
+from .discovery import discover_ports, finished
 from .findings import finding
 from .netbios_status import query_netbios_status
 from .probes import probe_null_session, probe_smb1, probe_smb2
@@ -92,8 +92,7 @@ def scan_targets(targets: Sequence[str], ports: Optional[Sequence[int]] = None,
     if not hosts:
         return results
     done = 0
-    lock = __import__("threading").Lock()
-    workers = max(1, min(threads, total, 64))
+    workers = max(1, min(threads, total))
 
     def _one(h: str) -> Dict[str, Any]:
         return scan_host(h, ports=ports, timeout=timeout, do_smb1=do_smb1,
@@ -101,22 +100,21 @@ def scan_targets(targets: Sequence[str], ports: Optional[Sequence[int]] = None,
 
     with cf.ThreadPoolExecutor(max_workers=workers) as ex:
         futs = {ex.submit(_one, h): h for h in hosts}
-        for fut in cf.as_completed(futs):
+        for fut in finished(ex, futs):
             try:
                 rep = fut.result()
             except Exception as e:
                 rep = empty_host_report(futs[fut])
                 rep["error"] = str(e)
             results.append(rep)
-            with lock:
-                done += 1
-                if live and (done % 2 == 0 or done == total):
-                    open_n = sum(1 for r in results if r.get("reachable"))
-                    sys.stdout.write(
-                        "\r" + progress_bar(done, total,
-                                            label=f"{done}/{total}  reachable={open_n}")
-                    )
-                    sys.stdout.flush()
+            done += 1
+            if live and (done % 2 == 0 or done == total):
+                open_n = sum(1 for r in results if r.get("reachable"))
+                sys.stdout.write(
+                    "\r" + progress_bar(done, total,
+                                        label=f"{done}/{total}  reachable={open_n}")
+                )
+                sys.stdout.flush()
     if live and total:
         print()
     results.sort(key=lambda r: tuple(int(x) for x in r["host"].split(".")

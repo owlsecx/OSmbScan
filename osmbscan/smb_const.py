@@ -53,9 +53,9 @@ _SMB1_DIALECTS: List[str] = [
     "LM1.2X002",
     "LANMAN2.1",
     "NT LM 0.12",
-    "SMB 2.002",
-    "SMB 2.???",
 ]
+# "SMB 2.002" / "SMB 2.???" are left out on purpose: a server that speaks both
+# versions would answer with SMB2 and hide that it still accepts SMBv1.
 
 # NT_STATUS codes we care about (little-endian as uint32)
 _STATUS_SUCCESS                = 0x00000000

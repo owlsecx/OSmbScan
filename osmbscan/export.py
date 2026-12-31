@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
 import re
@@ -13,13 +14,34 @@ from typing import Any, Dict, List
 
 from .colours import C, color
 from .config import CONFIG, _APP_DIR
-from .findings import CATEGORIES
-from .identity import __version__, __website__
+from .findings import CATEGORIES, max_severity
+from .htmlkit import html_chip, html_page, html_search, html_table, html_tiles
+from .identity import __author__, __version__, __website__
 from .ui import err, info, ok, stamp, warn
 
 # ═══════════════════════════════════════════════════════════════
-# EXPORT — TXT / CSV / JSON
+# EXPORT — TXT / CSV / JSON / HTML
 # ═══════════════════════════════════════════════════════════════
+
+def signing_state(smb2: Dict[str, Any]) -> str:
+    if not smb2.get("ok"):
+        return ""
+    return "required" if smb2.get("signing_required") else "enabled" if smb2.get("signing_enabled") else "disabled"
+
+
+def session_state(nulls: Dict[str, Any]) -> str:
+    """Answer to the anonymous user; "" when the check did not get that far."""
+    if not nulls.get("ok"):
+        return ""
+    if nulls.get("anonymous_accepted"):
+        return "accepted as guest" if nulls.get("guest_session") else "accepted"
+    return "refused"
+
+
+def csv_safe(value: Any) -> Any:
+    """A spreadsheet must not run a text as a formula."""
+    return "'" + value if isinstance(value, str) and value[:1] in ("=", "+", "-", "@") else value
+
 
 def report_to_txt(reports: List[Dict[str, Any]]) -> str:
     buf = io.StringIO()
@@ -51,7 +73,7 @@ def report_to_txt(reports: List[Dict[str, Any]]) -> str:
         nulls = r.get("null_session") or {}
         if nulls:
             buf.write(f"Null session     : "
-                      f"{'ACCEPTED' if nulls.get('anonymous_accepted') else 'rejected / auth required'}\n")
+                      f"{(session_state(nulls) or 'not determined').upper()}\n")
             buf.write(f"IPC$ anonymous   : "
                       f"{'yes' if nulls.get('ipc_connected') else 'no'}\n")
         nb = r.get("netbios") or {}
@@ -89,20 +111,17 @@ def report_to_csv(reports: List[Dict[str, Any]]) -> str:
         smb1 = r.get("smb1") or {}
         nulls = r.get("null_session") or {}
         nb = r.get("netbios") or {}
-        signing = ("required" if smb2.get("signing_required")
-                   else "enabled" if smb2.get("signing_enabled")
-                   else "disabled" if smb2.get("ok") else "")
         base = [
             r.get("host", ""),
             "yes" if r.get("reachable") else "no",
             ";".join(str(p) for p in r.get("open_ports") or []),
             smb2.get("dialect_name", ""),
-            signing,
+            signing_state(smb2),
             "yes" if smb1.get("smbv1_selected") else ("no" if smb1.get("ok") else ""),
             "yes" if nulls.get("anonymous_accepted") else ("no" if nulls.get("ok") else ""),
             "yes" if nulls.get("ipc_connected") else "",
-            nb.get("server_name", ""),
-            nb.get("workgroup", ""),
+            csv_safe(nb.get("server_name", "")),
+            csv_safe(nb.get("workgroup", "")),
             nb.get("mac", ""),
         ]
         findings = r.get("findings") or []
@@ -135,7 +154,6 @@ def report_to_json(reports: List[Dict[str, Any]]) -> str:
     data = [_jsonable_host(r) for r in reports]
     payload: Any
     if len(data) == 1:
-        payload = data[0]
         payload = {
             "tool": "OSmbScan", "version": __version__,
             "generated": stamp(), "host_report": data[0],
@@ -145,7 +163,43 @@ def report_to_json(reports: List[Dict[str, Any]]) -> str:
             "tool": "OSmbScan", "version": __version__,
             "generated": stamp(), "count": len(data), "reports": data,
         }
-    return json.dumps(payload, indent=2, default=str)
+    return json.dumps(payload, indent=2, default=str, ensure_ascii=False)
+
+def report_to_html(reports: List[Dict[str, Any]]) -> str:
+    worst = [max_severity(r.get("findings") or []) for r in reports]
+    body = html_tiles([
+        ("Hosts", len(reports), "scanned"),
+        ("Reachable", sum(bool(r.get("reachable")) for r in reports), "SMB port open"),
+        ("SMBv1", sum(bool((r.get("smb1") or {}).get("smbv1_selected")) for r in reports), "hosts accept it"),
+        ("Critical / high", sum(w in ("critical", "high") for w in worst), "hosts")])
+    rows = []
+    for r, w in zip(reports, worst):
+        if not r.get("reachable") and not (r.get("netbios") or {}).get("ok"):
+            continue
+        smb1, smb2, nulls, nb = (r.get(k) or {} for k in ("smb1", "smb2", "null_session", "netbios"))
+        rows.append([(html.escape(r["host"]), "n"), (html_chip(w, "good" if w == "pass" else w), "n"),
+                     ", ".join(map(str, r.get("open_ports") or [])), smb2.get("dialect_name", ""),
+                     signing_state(smb2) or "-", "yes" if smb1.get("smbv1_selected") else "no" if smb1.get("ok") or smb1.get("error") and smb2.get("ok") else "-",
+                     session_state(nulls) or "-", nb.get("server_name", ""), nb.get("workgroup", ""), nb.get("mac", "")])
+    if rows:
+        body += "<h2>Hosts</h2>" + html_search("Filter hosts and findings…") + html_table(
+            ["Host", "Worst", "Ports", "Dialect", "Signing", "SMBv1", "Null session", "NetBIOS name",
+             "Workgroup", "MAC"], rows, find=True)
+    order = ("critical", "high", "medium", "low", "info", "pass")
+    found = [(r["host"], x) for r in reports if r.get("reachable") or (r.get("netbios") or {}).get("ok")
+             for x in r.get("findings") or []]
+    if found:
+        body += "<h2>Findings</h2>" + html_table(["Severity", "Host", "Category", "Finding", "Detail", "Fix"], [
+            [(html_chip(x["severity"], "good" if x["severity"] == "pass" else x["severity"]), "n"), (html.escape(h), "n"),
+             CATEGORIES.get(x["category"], x["category"]), x["title"], x.get("detail", ""),
+             "" if x["severity"] in ("pass", "info") else x.get("fix", "")]
+            for h, x in sorted(found, key=lambda f: order.index(f[1]["severity"]))], find=True)
+    return html_page("OSmbScan", __version__, f"{__author__} · {__website__}", "SMB / NetBIOS exposure",
+                     [("Generated", stamp())], body, "safe enumeration, no exploitation")
+
+
+FORMATS = {"txt": report_to_txt, "csv": report_to_csv, "json": report_to_json, "html": report_to_html}
+
 
 def _safe_name(host: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", host or "report")[:60]
@@ -228,33 +282,32 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
             return
     _write_file(target, result)
 
-def offer_export(reports: List[Dict[str, Any]], label: str = "") -> None:
+def offer_export(reports: List[Dict[str, Any]], label: str = "", formats=None) -> None:
+    """Ask for a format and a place; also used for comparisons."""
+    formats = formats or FORMATS
     if not reports:
         return
     print()
     try:
         if input(color("  [»] Export report? [y/N]: ", C.YELLOW)).strip().lower() != "y":
             return
+        print()
+        kinds = list(formats)
+        for i, kind in enumerate(kinds, 1):
+            print(f"  {color(f'[{i}]', C.GREEN)}  {kind.upper()}")
+        choice = input(color("  [»] Format [1]: ", C.CYAN)).strip() or "1"
     except EOFError:
         return
-    print()
-    print(f"  {color('[1]', C.GREEN)}  TXT")
-    print(f"  {color('[2]', C.GREEN)}  CSV")
-    print(f"  {color('[3]', C.GREEN)}  JSON")
-    try:
-        fmt = input(color("  [»] Format [1]: ", C.CYAN)).strip() or "1"
-    except EOFError:
-        fmt = "1"
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = f"osmbscan-{label or _safe_name(reports[0].get('host', 'scan'))}-{ts}"
-    if fmt == "2":
-        data, ext = report_to_csv(reports), ".csv"
-    elif fmt == "3":
-        data, ext = report_to_json(reports), ".json"
-    else:
-        data, ext = report_to_txt(reports), ".txt"
-    offer_save(data, base + ext, ask_first=False)
-    offer_clipboard(data)
+    if choice not in ("1", "2", "3", "4"):
+        err("Invalid choice.")
+        return
+    kind = kinds[int(choice) - 1]
+    data = formats[kind](reports)
+    base = f"osmbscan-{_safe_name(label or 'scan')}-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    offer_save(data, f"{base}.{kind}", ask_first=False)
+    if kind != "html":
+        offer_clipboard(data)
+
 
 def offer_clipboard(result: str) -> None:
     if not CONFIG.get("clipboard", True):

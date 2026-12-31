@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osmbscan"
-version = "1.0"
-description = "SMB / NetBIOS exposure scanner (pure stdlib, no exploitation) — threaded TCP discovery on 139/445, hand-built SMB1/SMB2 negotiate probes (dialects, signing, SMBv1, server GUID), NetBIOS UDP 137 node-status, anonymous/null-session hints, vulnerability hints with remediation, per-host reports and TXT/CSV/JSON export"
+version = "2.0.0"
+description = "SMB / NetBIOS exposure scanner (pure stdlib, no exploitation) — threaded TCP discovery on 139/445, hand-built SMB1/SMB2 negotiate probes (dialects, signing, SMBv1, server GUID), NetBIOS UDP 137 node-status, anonymous/null-session hints, vulnerability hints with remediation, per-host reports and comparison with an earlier scan and HTML/TXT/CSV/JSON export"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "GPL-3.0-only" }

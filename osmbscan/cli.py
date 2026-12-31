@@ -5,14 +5,15 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .compare import CHANGE_FORMATS, ReportError, compare_scans, load_reports, render_changes
 from .config import CONFIG
-from .export import report_to_csv, report_to_json, report_to_txt
+from .export import FORMATS
 from .findings import _SEV_RANK
 from .identity import __version__
 from .modules import module_selftest
 from .render import render_host_report, render_summary
 from .scan import scan_targets
-from .targets import TargetError, expand_targets, parse_ports
+from .targets import TargetError, expand_targets, parse_ports, read_targets
 
 # ═══════════════════════════════════════════════════════════════
 # CLI MODE
@@ -20,12 +21,17 @@ from .targets import TargetError, expand_targets, parse_ports
 
 _EPILOG = """examples:
   OSmbScan --target 192.168.1.10
-  OSmbScan --target 192.168.1.0/24 --threads 64
+  OSmbScan --target 192.168.1.0/24 --threads 64 -o monday.json
+  OSmbScan --file servers.txt --baseline monday.json -o changes.html
+  OSmbScan --compare monday.json friday.json
   OSmbScan --target fileserver.local --ports 445 --json -o report.json
   OSmbScan --target 10.0.0.5 --netbios --null-session
   OSmbScan --target 127.0.0.1 --timeout 1 --fail-on high
   OSmbScan --selftest
   OSmbScan --version
+
+exit status: 0 = done, 1 = error, 2 = --fail-on matched or wrong use,
+             3 = a comparison found changes, 130 = interrupted
 """
 
 def _emit(text: str, out: Optional[str]) -> int:
@@ -42,8 +48,21 @@ def _emit(text: str, out: Optional[str]) -> int:
         print(text)
     return 0
 
-def _fmt(reports: List[Dict[str, Any]], fmt: str) -> str:
-    return {"json": report_to_json, "csv": report_to_csv}.get(fmt, report_to_txt)(reports)
+def _format_of(args: argparse.Namespace) -> str:
+    """--format, else the ending of the output file, else text."""
+    ending = Path(args.output or "").suffix.lower()[1:]
+    return "json" if args.json else args.format or (ending if ending in FORMATS else "txt")
+
+
+def _finish_comparison(old, new, args: argparse.Namespace) -> int:
+    rows = compare_scans(old, new)
+    fmt = _format_of(args)
+    if args.output or fmt != "txt":
+        if _emit(CHANGE_FORMATS[fmt](rows), args.output):
+            return 1
+    else:
+        render_changes(rows)
+    return 3 if rows else 0
 
 def _fail_on_hit(reports: List[Dict[str, Any]], threshold: str) -> bool:
     """Return True if any finding is at or above the given severity."""
@@ -70,6 +89,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--target", "-t", metavar="HOST/CIDR",
                         help="target host, IP, or CIDR (max /24)")
+    parser.add_argument("--file", "-f", metavar="FILE",
+                        help="read targets from a text file, one per line")
+    parser.add_argument("--baseline", metavar="OLD.json",
+                        help="scan, then show what changed since a saved report")
+    parser.add_argument("--compare", nargs=2, metavar=("OLD.json", "NEW.json"),
+                        help="compare two saved reports without scanning")
     parser.add_argument("--ports", "-p", default=None,
                         help="ports to check (default: 139,445)")
     parser.add_argument("--netbios", action="store_true",
@@ -90,8 +115,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
                         help="max concurrent hosts (default: 32)")
     parser.add_argument("--json", action="store_true",
                         help="emit JSON (same as --format json)")
-    parser.add_argument("--format", choices=["txt", "csv", "json"],
-                        help="report format for stdout / -o")
+    parser.add_argument("--format", choices=list(FORMATS),
+                        help="report format (default: by the ending of -o, else txt)")
     parser.add_argument("-o", "--output", metavar="FILE",
                         help="write report to FILE")
     parser.add_argument("--fail-on", metavar="SEV",
@@ -111,8 +136,13 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
 
     if args.selftest:
         # Run self-test without interactive pause noise
-        module_selftest()
-        return 0
+        return 0 if module_selftest() else 1
+    if args.compare:
+        try:
+            return _finish_comparison(load_reports(args.compare[0]), load_reports(args.compare[1]), args)
+        except ReportError as e:
+            print(f"[ERROR] {e}", file=sys.stderr)
+            return 1
 
     if args.timeout is not None:
         if not 0.5 <= args.timeout <= 60:
@@ -123,9 +153,8 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
             parser.error("--threads must be between 1 and 256")
         CONFIG["threads"] = int(args.threads)
 
-    if not args.target:
-        parser.print_help()
-        return 0
+    if bool(args.target) == bool(args.file):
+        parser.error("give either --target or --file")
 
     try:
         ports = parse_ports(args.ports or str(CONFIG.get("ports", "139,445")))
@@ -133,9 +162,15 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 1
 
+    guard = int(CONFIG.get("max_cidr", 24))
+    problems: List[str] = []
     try:
-        hosts = expand_targets(args.target, max_prefix=int(CONFIG.get("max_cidr", 24)))
-    except TargetError as e:
+        if args.file:
+            hosts, problems = read_targets(args.file, guard)
+        else:
+            hosts = expand_targets(args.target, max_prefix=guard)
+        baseline = load_reports(args.baseline) if args.baseline else None
+    except (TargetError, ReportError) as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 1
 
@@ -144,8 +179,10 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
     do_smb1 = not args.no_smb1
     do_smb2 = not args.no_smb2
 
-    fmt = "json" if args.json else (args.format or ("txt" if not args.output else "txt"))
-    live = sys.stderr.isatty() and not args.quiet and fmt == "txt" and not args.output
+    fmt = _format_of(args)
+    live = sys.stdout.isatty() and not args.quiet and fmt == "txt" and not args.output
+    for p in problems:
+        print(f"[!] skipped: {p}", file=sys.stderr)
 
     if not args.quiet:
         print(
@@ -169,8 +206,10 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
         return 130
 
     rc = 0
-    if args.output or fmt != "txt" or args.json:
-        rc = _emit(_fmt(reports, fmt), args.output)
+    if baseline is not None:
+        rc = _finish_comparison(baseline, reports, args)
+    elif args.output or fmt != "txt":
+        rc = _emit(FORMATS[fmt](reports), args.output)
     else:
         if len(reports) == 1:
             render_host_report(reports[0], verbose=not args.quiet, show_pass=not args.quiet)

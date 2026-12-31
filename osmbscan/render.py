@@ -82,8 +82,8 @@ def render_host_report(report: Dict[str, Any], verbose: bool = True,
                 info(f"IPC$: {nulls.get('ipc', {}).get('error') or 'not connected'}")
         elif nulls.get("auth_required"):
             ok("Authentication required (anonymous rejected)")
-        elif nulls.get("error"):
-            info(nulls["error"])
+        else:
+            info(f"Not determined: {nulls.get('error') or 'no answer'}")
 
     nb = report.get("netbios") or {}
     if nb.get("ok"):

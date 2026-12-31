@@ -13,6 +13,7 @@ from .config import CONFIG, _CONFIG_FILE, _DEFAULT_CONFIG, save_config
 from .discovery import discover_hosts
 from .export import _safe_name, offer_export
 from .findings import CATEGORIES, sev_label
+from .compare import CHANGE_FORMATS, ReportError, compare_scans, load_reports, render_changes
 from .identity import __author__, __version__, __website__
 from .netbios_proto import decode_netbios_name, encode_netbios_name, nbs_unwrap, nbs_wrap
 from .netbios_status import build_netbios_node_status, parse_netbios_node_status, query_netbios_status
@@ -20,7 +21,7 @@ from .render import render_host_report, render_summary
 from .scan import empty_host_report, scan_targets
 from .smb import _smb1_header, build_smb1_negotiate, build_smb2_header, build_smb2_negotiate, parse_smb1_negotiate_response, parse_smb2_negotiate_response
 from .smb_const import _SMB1_PROTOCOL, _SMB2_DIALECTS, _SMB2_NEGOTIATE, _SMB2_PROTOCOL, _SMB_COM_NEGOTIATE, _SMB_FLAGS2_NT_STATUS
-from .targets import TargetError, expand_targets, parse_ports
+from .targets import TargetError, expand_targets, parse_ports, read_targets
 from .ui import ask, confirm, err, hint, info, ok, print_header, section, table, warn, wrap_print
 
 # ═══════════════════════════════════════════════════════════════
@@ -150,7 +151,7 @@ def module_netbios() -> None:
 
 def module_null_session() -> None:
     print_header("Null / Guest Session Hint")
-    hint("Sends anonymous SMB2 SESSION_SETUP only — no passwords, no brute force.")
+    hint("Logs in as the anonymous user — no name, no password, no brute force.")
     warn("AUTHORIZED USE ONLY.")
     hosts = _prompt_target()
     if not hosts:
@@ -225,11 +226,34 @@ def module_cidr_scan() -> None:
     if confirm(f"Probe SMB on {len(reachable)} reachable host(s)?", default=True):
         _run_and_present(reachable, ports)
 
-def module_export_last() -> None:
-    print_header("Export Helper")
-    hint("Run a scan first from the menu, then use the export prompt shown after results.")
-    hint("From CLI: OSmbScan --target HOST --json -o report.json")
-    info(f"Default save directory: {CONFIG.get('save_dir')}")
+def module_targets_file() -> None:
+    print_header("Scan Targets From a File")
+    hint("One host, IP or CIDR per line; # starts a comment. Authorized targets only.")
+    path = ask("File").strip("'\"")
+    if not path:
+        err("No file entered."); return
+    try:
+        hosts, problems = read_targets(path, int(CONFIG.get("max_cidr", 24)))
+    except TargetError as e:
+        err(str(e)); return
+    for p in problems:
+        warn(f"skipped: {p}")
+    info(f"{len(hosts)} hosts")
+    if len(hosts) > 32 and not confirm(f"Scan all {len(hosts)} hosts?", default=False):
+        info("Cancelled."); return
+    _run_and_present(hosts, _prompt_ports())
+
+
+def module_compare() -> None:
+    print_header("Compare Two Scans")
+    hint("Both files are JSON reports saved by OSmbScan.")
+    old, new = (ask(f"{name} report").strip("'\"") for name in ("Older", "Newer"))
+    try:
+        rows = compare_scans(load_reports(old), load_reports(new))
+    except ReportError as e:
+        err(str(e)); return
+    render_changes(rows)
+    offer_export(rows, "comparison", CHANGE_FORMATS)
 
 def module_settings() -> None:
     print_header("Settings")
@@ -296,9 +320,9 @@ def module_about() -> None:
         "• Probe SMBv1 and SMB2/3 negotiate (pure stdlib sockets + struct)",
         "• Detect SMBv1, dialects, signing required/enabled, server GUID",
         "• Query NetBIOS node status (UDP 137) for names / workgroup / MAC",
-        "• Anonymous session hint (no brute force, no file download)",
+        "• Anonymous session check (no brute force, no file download)",
         "• Vulnerability HINTS only — EternalBlue note, relay risk, guest",
-        "• Export TXT / CSV / JSON reports",
+        "• Compare with an earlier scan; export TXT / CSV / JSON / HTML reports",
     ):
         print(color(f"  {line}", C.WHITE))
     print()
@@ -312,13 +336,13 @@ def module_about() -> None:
         print(color(f"  {line}", C.ORANGE))
     print()
     warn("AUTHORIZED USE ONLY — scan only systems you own or have permission to test.")
-    hint("Built for Khaled's OWL OS  ·  owlsec.org")
+    hint("Built for Owl OS  ·  owlsec.org")
     print()
     section("Finding categories")
     for cat, name in CATEGORIES.items():
         print(f"  │ {color(cat, C.CYAN):<22} {name}")
 
-def module_selftest() -> None:
+def module_selftest() -> bool:
     """Unit-test packet builders / parsers with crafted buffers (offline)."""
     print_header("Self-Test — Packet Builders & Parsers")
     passed = 0
@@ -343,6 +367,10 @@ def module_selftest() -> None:
     dialect_count = struct.unpack_from("<H", pkt, 64 + 2)[0]
     check("SMB2 dialect count", dialect_count == len(_SMB2_DIALECTS),
           f"count={dialect_count}")
+
+    context_at, contexts = struct.unpack_from("<IH", pkt, 64 + 28)
+    check("SMB 3.1.1 integrity context", contexts == 2 and context_at % 8 == 0
+          and pkt[context_at:context_at + 2] == b"\x01\x00")
 
     # Craft a minimal SMB2 negotiate response and parse it
     # Header (64) + body with StructureSize=65, SecurityMode=0x0003 (enabled+required),
@@ -379,31 +407,19 @@ def module_selftest() -> None:
     check("SMB1 command NEGOTIATE", s1[4] == _SMB_COM_NEGOTIATE)
     check("SMB1 contains NT LM 0.12", b"NT LM 0.12\x00" in s1)
 
-    # Craft SMB1 negotiate response selecting NT LM 0.12 (index 5)
-    # with signing required (security_mode bit 0x08)
-    h1 = bytearray(_smb1_header(_SMB_COM_NEGOTIATE, flags2=_SMB_FLAGS2_NT_STATUS))
-    # WordCount=17, DialectIndex=5, SecurityMode=0x0F (user+encrypt+sig+req)
-    words = struct.pack("<HHHHIIHH", 5, 0x000F, 50, 1, 16644, 65536, 0, 0)
-    # Actually pack carefully: DialectIndex(2) SecurityMode(2) MaxMpx(2) MaxVC(2)
-    # MaxBuffer(4) MaxRaw(4) SessionKey(4) Capabilities(4) SystemTime(8) TimeZone(2) ChallengeLen(2)
-    # = 2*17 = 34 bytes of words after WordCount
-    w = bytearray()
-    w += struct.pack("<HHHH", 5, 0x000F, 50, 1)
-    w += struct.pack("<II", 16644, 65536)
-    w += struct.pack("<II", 0, 0x80000000)  # session key, CAP_EXTENDED_SECURITY
-    w += struct.pack("<Q", 0)               # system time (4 words)
-    w += struct.pack("<HH", 0, 0)           # tz, challenge len
-    # Wire layout yields 18 words (36 bytes); WordCount reflects that.
-    wc = len(w) // 2
-    guid = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").bytes_le
-    blob = guid + b"\x00" * 8
-    body1 = bytes([wc]) + bytes(w) + struct.pack("<H", len(blob)) + blob
-    sample1 = bytes(h1) + body1
+    # SMB1 answer as a server sends it: NT LM 0.12 (index 5), signing required,
+    # 17 words, then the server GUID (CAP_EXTENDED_SECURITY)
+    h1 = _smb1_header(_SMB_COM_NEGOTIATE, flags2=_SMB_FLAGS2_NT_STATUS)
+    check("SMB1 header layout", h1[9:12] == b"\x18\x00\x40" and h1[30:32] == b"\x01\x00")
+    words = struct.pack("<HBHHIIIIQHB", 5, 0x0F, 50, 1, 16644, 65536, 0, 0x80000000, 0, 0, 0)
+    blob = uuid.UUID("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").bytes_le + b"\x00" * 8
+    sample1 = h1 + bytes([len(words) // 2]) + words + struct.pack("<H", len(blob)) + blob
     p1 = parse_smb1_negotiate_response(sample1)
     check("Parse crafted SMB1 response ok", p1.get("ok") is True, p1.get("error", ""))
     check("SMB1 dialect NT LM 0.12", p1.get("dialect_name") == "NT LM 0.12")
     check("SMB1 smbv1_selected", p1.get("smbv1_selected") is True)
     check("SMB1 signing required", p1.get("signing_required") is True)
+    check("SMB1 server GUID", p1.get("server_guid") == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
 
     # NetBIOS encode / decode round-trip
     enc = encode_netbios_name("FILESERVER", 0x20)
@@ -472,4 +488,4 @@ def module_selftest() -> None:
         ok(f"All {passed} checks passed")
     else:
         err(f"{failed} failed, {passed} passed")
-    return
+    return failed == 0

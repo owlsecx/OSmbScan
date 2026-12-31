@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import ipaddress
 import socket
-from typing import List, Optional
+from pathlib import Path
+from typing import List, Optional, Tuple
 
 # ═══════════════════════════════════════════════════════════════
 # TARGET / PORT HELPERS
@@ -88,6 +89,29 @@ def expand_targets(spec: str, max_prefix: int = 24) -> List[str]:
     if not ip_s:
         raise TargetError(f"could not resolve host '{spec}'")
     return [ip_s]
+
+def read_targets(path: str, max_prefix: int = 24) -> Tuple[List[str], List[str]]:
+    """
+    Hosts of a text file, one target per line, "#" starts a comment.
+    Returns (addresses without repeats, lines that could not be used).
+    """
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as e:
+        raise TargetError(f"cannot read {path}: {e.strerror or e}") from e
+    hosts: List[str] = []
+    problems: List[str] = []
+    for line in text.splitlines():
+        for spec in line.split("#")[0].replace(",", " ").split():
+            try:
+                hosts += expand_targets(spec, max_prefix)
+            except TargetError as e:
+                problems.append(str(e))
+    hosts = list(dict.fromkeys(hosts))
+    if not hosts:
+        raise TargetError(f"no usable target in {path}" + (f" ({problems[0]})" if problems else ""))
+    return hosts, problems
+
 
 def is_private_or_loopback(ip: str) -> bool:
     try:

@@ -19,14 +19,13 @@ def analyze_host(host_report: Dict[str, Any]) -> List[Dict[str, str]]:
     open_ports = host_report.get("open_ports", [])
 
     # ── Discovery ──
-    if not open_ports:
+    if ports and not open_ports:
         findings.append(finding(
             "discovery", "ports_closed", "info",
             "No SMB ports open",
-            detail=f"TCP 139/445 closed or filtered on {host}.",
+            detail=f"TCP {'/'.join(ports)} closed or filtered on {host}.",
             fix="No action required if SMB is intentionally disabled.",
         ))
-        return findings
 
     for p in open_ports:
         findings.append(finding(
@@ -81,6 +80,12 @@ def analyze_host(host_report: Dict[str, Any]) -> List[Dict[str, str]]:
             "smbv1", "smb1_negotiate_ok", "info",
             "SMB1 negotiate answered",
             detail=f"Dialect: {smb1.get('dialect_name') or 'unknown'}",
+        ))
+    elif open_ports and smb1.get("error") and "timed out" in smb1["error"] and not smb2.get("ok"):
+        findings.append(finding(
+            "smbv1", "smb1_unknown", "info",
+            "SMBv1 not determined",
+            detail="Neither version of the protocol was answered in time.",
         ))
     elif open_ports and smb1.get("error"):
         findings.append(finding(
@@ -215,8 +220,8 @@ def analyze_host(host_report: Dict[str, Any]) -> List[Dict[str, str]]:
         if nulls.get("session", {}).get("more_processing"):
             findings.append(finding(
                 "session", "ntlm_challenge", "info",
-                "Server issued NTLM challenge (auth required)",
-                detail="STATUS_MORE_PROCESSING_REQUIRED — normal for secured hosts. Credentials not supplied.",
+                "Server issued an NTLM challenge and refused the anonymous answer",
+                detail="Normal for secured hosts. No credentials were supplied.",
             ))
     elif open_ports and nulls.get("error"):
         findings.append(finding(
@@ -245,7 +250,7 @@ def analyze_host(host_report: Dict[str, Any]) -> List[Dict[str, str]]:
                 detail=f"MAC {nb.get('mac')} returned in node-status trailer.",
                 fix="Block UDP 137 at the perimeter; NetBIOS is rarely needed across subnets.",
             ))
-    elif nb.get("error"):
+    elif nb.get("error") and open_ports:
         findings.append(finding(
             "netbios", "no_response", "pass",
             "No NetBIOS node-status response",

@@ -7,7 +7,7 @@ import traceback
 
 from .colours import C, clear, color, no_color, pause, terminal_width
 from .identity import __website__
-from .modules import module_about, module_cidr_scan, module_full_scan, module_netbios, module_null_session, module_quick_discover, module_selftest, module_settings, module_single_host_detail, module_smb_probe, module_vuln_hints
+from .modules import module_about, module_cidr_scan, module_compare, module_full_scan, module_netbios, module_null_session, module_quick_discover, module_selftest, module_settings, module_single_host_detail, module_smb_probe, module_targets_file, module_vuln_hints
 from .ui import banner, err, warn
 
 # ═══════════════════════════════════════════════════════════════
@@ -23,6 +23,8 @@ _MENU_ITEMS = [
     ("6",  C.MAGENTA, "Vulnerability Hints",  "SMBv1 / signing / guest exposure notes"),
     ("7",  C.MAGENTA, "Single-Host Deep Dive","verbose report for one target"),
     ("8",  C.MAGENTA, "CIDR Range Scan",      "discover then probe (max /24)"),
+    ("F",  C.MAGENTA, "Targets From File",    "one host / CIDR per line"),
+    ("C",  C.MAGENTA, "Compare Scans",        "what changed between two JSON reports"),
     ("9",  C.BLUE,    "Self-Test",            "offline packet builder / parser checks"),
     ("S",  C.YELLOW,  "Settings",             "timeout, threads, ports, save dir ..."),
     ("A",  C.YELLOW,  "About",                "version, scope, authorized-use notice"),
@@ -38,6 +40,8 @@ _DISPATCH = {
     "6":  module_vuln_hints,
     "7":  module_single_host_detail,
     "8":  module_cidr_scan,
+    "F":  module_targets_file,
+    "C":  module_compare,
     "9":  module_selftest,
     "S":  module_settings,
     "A":  module_about,

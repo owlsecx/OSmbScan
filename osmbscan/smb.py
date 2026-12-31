@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import struct
 import uuid
 from typing import Any, Dict, Optional, Sequence
@@ -14,25 +15,14 @@ def build_smb1_header(command: int, flags: int = 0x18, flags2: int = 0xC853,
                       mid: int = 1, uid: int = 0, tid: int = 0,
                       pid: int = 0xFEFF, status: int = 0) -> bytes:
     """
-    Build a 32-byte SMB1 header (MS-CIFS wire layout):
-      0  Protocol (4)   4 Command (1)   5 Flags (1)   6 Flags2 (2)
-      8  PIDHigh (2)   10 SecurityFeatures (8)  [Status in first 4 when NT_STATUS]
-     18  Reserved (2)  20 TID (2)  22 PID (2)  24 UID (2)  26 MID (2)
+    Build a 32-byte SMB1 header (MS-CIFS 2.2.3.1):
+      0  Protocol (4)   4 Command (1)   5 Status (4)   9 Flags (1)  10 Flags2 (2)
+     12  PIDHigh (2)   14 SecurityFeatures (8)  22 Reserved (2)
+     24  TID (2)  26 PID (2)  28 UID (2)  30 MID (2)
     """
-    buf = bytearray(32)
-    buf[0:4] = _SMB1_PROTOCOL
-    buf[4] = command & 0xFF
-    buf[5] = flags & 0xFF
-    struct.pack_into("<H", buf, 6, flags2 & 0xFFFF)
-    struct.pack_into("<H", buf, 8, 0)  # PIDHigh
-    if flags2 & _SMB_FLAGS2_NT_STATUS:
-        struct.pack_into("<I", buf, 10, status & 0xFFFFFFFF)
-    struct.pack_into("<H", buf, 18, 0)            # Reserved
-    struct.pack_into("<H", buf, 20, tid & 0xFFFF)
-    struct.pack_into("<H", buf, 22, pid & 0xFFFF)
-    struct.pack_into("<H", buf, 24, uid & 0xFFFF)
-    struct.pack_into("<H", buf, 26, mid & 0xFFFF)
-    return bytes(buf)
+    return struct.pack("<4sBIBHH8sHHHHH", _SMB1_PROTOCOL, command & 0xFF, status & 0xFFFFFFFF,
+                       flags & 0xFF, flags2 & 0xFFFF, 0, b"", 0, tid & 0xFFFF, pid & 0xFFFF,
+                       uid & 0xFFFF, mid & 0xFFFF)
 
 # Alias used by self-test / internal callers
 _smb1_header = build_smb1_header
@@ -66,19 +56,11 @@ def parse_smb1_header(data: bytes) -> Dict[str, Any]:
         raise ValueError("SMB1 header truncated")
     if data[0:4] != _SMB1_PROTOCOL:
         raise ValueError("not an SMB1 PDU")
-    flags2 = struct.unpack_from("<H", data, 6)[0]
-    status = struct.unpack_from("<I", data, 10)[0]
+    _, command, status, flags, flags2, _, _, _, tid, pid, uid, mid = struct.unpack_from("<4sBIBHH8sHHHHH", data)
     return {
-        "protocol": "SMB1",
-        "command": data[4],
-        "flags": data[5],
-        "flags2": flags2,
-        "status": status,
-        "status_name": status_name(status),
-        "tid": struct.unpack_from("<H", data, 20)[0],
-        "pid": struct.unpack_from("<H", data, 22)[0],
-        "uid": struct.unpack_from("<H", data, 24)[0],
-        "mid": struct.unpack_from("<H", data, 26)[0],
+        "protocol": "SMB1", "command": command, "flags": flags, "flags2": flags2,
+        "status": status, "status_name": status_name(status),
+        "tid": tid, "pid": pid, "uid": uid, "mid": mid,
     }
 
 def parse_smb1_negotiate_response(data: bytes) -> Dict[str, Any]:
@@ -133,44 +115,21 @@ def parse_smb1_negotiate_response(data: bytes) -> Dict[str, Any]:
         if dialect_index < len(_SMB1_DIALECTS):
             dname = _SMB1_DIALECTS[dialect_index]
             result["dialect_name"] = dname
-            if dname.startswith("SMB 2"):
-                result["smb2_upgrade"] = True
-                result["smbv1_selected"] = False
-            else:
-                result["smbv1_selected"] = True
+            result["smbv1_selected"] = True
         else:
             result["dialect_name"] = f"index={dialect_index}"
-            result["smbv1_selected"] = dialect_index <= 5
-        # Extended response (NT LM 0.12 style) has WordCount = 17
-        if word_count >= 13 and len(data) >= 33 + 2 * word_count:
-            # Words: DialectIndex(1), SecurityMode(1), MaxMpxCount, MaxNumberVCs,
-            #        MaxBufferSize(2 words), MaxRawSize(2), SessionKey(2),
-            #        Capabilities(2), SystemTime(4), ServerTimeZone(1), ChallengeLength(1)
-            off = 33
-            # DialectIndex already read
-            off += 2
-            security_mode = struct.unpack_from("<H", data, off)[0]; off += 2
-            result["security_mode"] = security_mode
+        # NT LM 0.12 answers with 17 words (MS-CIFS 2.2.4.52.2); SecurityMode is one byte
+        if word_count >= 17 and len(data) >= 33 + 2 * word_count:
+            _, mode, mpx, vcs, max_buffer, _, key, caps, when, _, _ = struct.unpack_from("<HBHHIIIIQHB", data, 33)
             # SecurityMode bits: 0x01 = user-level, 0x02 = encrypt passwords,
             #   0x04 = security signatures enabled, 0x08 = signatures required
-            result["signing_enabled"] = bool(security_mode & 0x04)
-            result["signing_required"] = bool(security_mode & 0x08)
-            if word_count >= 17:
-                result["max_mpx"] = struct.unpack_from("<H", data, off)[0]; off += 2
-                result["vc_number"] = struct.unpack_from("<H", data, off)[0]; off += 2
-                result["max_buffer"] = struct.unpack_from("<I", data, off)[0]; off += 4
-                off += 4  # MaxRawSize
-                result["session_key"] = struct.unpack_from("<I", data, off)[0]; off += 4
-                result["capabilities"] = struct.unpack_from("<I", data, off)[0]; off += 4
-                if off + 8 <= 33 + 2 * word_count:
-                    result["system_time"] = struct.unpack_from("<Q", data, off)[0]
-            # ByteCount + optional ServerGUID (16) when CAP_EXTENDED_SECURITY
-            bc_off = 33 + 2 * word_count
-            if len(data) >= bc_off + 2:
-                byte_count = struct.unpack_from("<H", data, bc_off)[0]
-                blob = data[bc_off + 2: bc_off + 2 + byte_count]
-                if (result["capabilities"] & 0x80000000) and len(blob) >= 16:
-                    result["server_guid"] = str(uuid.UUID(bytes_le=blob[:16]))
+            result.update(security_mode=mode, signing_enabled=bool(mode & 0x04),
+                          signing_required=bool(mode & 0x08), max_mpx=mpx, vc_number=vcs,
+                          max_buffer=max_buffer, session_key=key, capabilities=caps, system_time=when)
+            # ByteCount, then the ServerGUID (16) when CAP_EXTENDED_SECURITY
+            blob = data[33 + 2 * word_count + 2:]
+            if caps & 0x80000000 and len(blob) >= 16:
+                result["server_guid"] = str(uuid.UUID(bytes_le=blob[:16]))
         result["ok"] = True
     except Exception as e:
         result["error"] = f"parse error: {e}"
@@ -241,21 +200,29 @@ def build_smb2_negotiate(dialects: Optional[Sequence[int]] = None,
     # Negotiate request body (36 bytes fixed + 2*N dialects)
     # StructureSize(2)=36 DialectCount(2) SecurityMode(2) Reserved(2)
     # Capabilities(4) ClientGuid(16) NegotiateContextOffset/ClientStartTime(8)
-    client_guid = uuid.uuid4().bytes  # random per probe
-    security_mode = _SMB2_NEGOTIATE_SIGNING_ENABLED if signing_enabled else 0
+    dialect_list = b"".join(struct.pack("<H", d & 0xFFFF) for d in dialects)
+    contexts, offset, count = b"", 0, 0
+    if 0x0311 in dialects:
+        # SMB 3.1.1 requires these contexts; without them a server refuses the
+        # whole request with STATUS_INVALID_PARAMETER (MS-SMB2 3.3.5.4)
+        end = 64 + 36 + len(dialect_list)
+        offset, count = (end + 7) & ~7, 2
+        integrity = struct.pack("<HHH", 1, 32, 1) + os.urandom(32)      # SHA-512 and a salt
+        ciphers = struct.pack("<5H", 4, 2, 1, 4, 3)                     # AES-GCM / AES-CCM
+        contexts = (b"\x00" * (offset - end)
+                    + struct.pack("<HHI", 1, len(integrity), 0) + integrity + b"\x00" * (-len(integrity) % 8)
+                    + struct.pack("<HHI", 2, len(ciphers), 0) + ciphers)
     body = struct.pack(
-        "<HHHHI",
+        "<HHHHI16sIHH",
         36,                     # StructureSize
         len(dialects),          # DialectCount
-        security_mode,          # SecurityMode
+        _SMB2_NEGOTIATE_SIGNING_ENABLED if signing_enabled else 0,
         0,                      # Reserved
         0,                      # Capabilities (no DFS / leasing advertised)
+        uuid.uuid4().bytes,     # ClientGuid, random per probe
+        offset, count, 0,       # NegotiateContextOffset, Count, Reserved
     )
-    body += client_guid
-    body += struct.pack("<Q", 0)  # NegotiateContextOffset / ClientStartTime
-    for d in dialects:
-        body += struct.pack("<H", d & 0xFFFF)
-    return header + body
+    return header + body + dialect_list + contexts
 
 def parse_smb2_negotiate_response(data: bytes) -> Dict[str, Any]:
     """
@@ -278,9 +245,9 @@ def parse_smb2_negotiate_response(data: bytes) -> Dict[str, Any]:
             result["error"] = "empty response"
             return result
         if data[0:4] == _SMB1_PROTOCOL:
-            # Server answered with SMB1 — rare for an SMB2-only probe
             result["protocol"] = "SMB1"
-            return parse_smb1_negotiate_response(data)
+            result["error"] = "server answered with SMBv1"
+            return result
         hdr = parse_smb2_header(data)
         result["status"] = hdr["status"]
         result["status_name"] = hdr["status_name"]
@@ -387,6 +354,18 @@ def _ntlmssp_negotiate_anonymous() -> bytes:
     flags = 0x00000001 | 0x00000002 | 0x00000004 | 0x00000200 | 0x00008000 | 0x20000000 | 0x80000000
     # DomainNameFields + WorkstationFields (empty) — 8+8 bytes of zeros after flags
     return signature + msg_type + struct.pack("<I", flags) + (b"\x00" * 16)
+
+def ntlmssp_anonymous_authenticate() -> bytes:
+    """
+    NTLMSSP AUTHENTICATE message (type 3) of an anonymous user: no name, no
+    password, no response (MS-NLMP 3.2.5.1.2). The server decides on it
+    whether it lets unauthenticated users in.
+    """
+    names = b"".join(struct.pack("<HHI", size, size, 64) for size in (1, 0, 0, 0, 0, 0))
+    # UNICODE | REQUEST_TARGET | NTLM | ANONYMOUS | ALWAYS_SIGN | 128 | 56
+    flags = 0x00000001 | 0x00000004 | 0x00000200 | 0x00000800 | 0x00008000 | 0x20000000 | 0x80000000
+    return b"NTLMSSP\x00" + struct.pack("<I", 3) + names + struct.pack("<I", flags) + b"\x00"
+
 
 def parse_smb2_session_setup_response(data: bytes) -> Dict[str, Any]:
     """Parse SMB2 SESSION_SETUP response; classify anonymous acceptance."""
