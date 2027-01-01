@@ -19,7 +19,7 @@ discover · negotiate · dialects · signing · SMBv1 · NetBIOS · null-session
 
 ---
 
-> ⚠️ **AUTHORIZED USE ONLY.** Scan only hosts you own or have explicit written
+> ⚠️ **AUTHORISED USE ONLY.** Scan only hosts you own or have explicit written
 > permission to assess. OSmbScan performs safe enumeration — **no exploitation,
 > no brute force, no file listing beyond an IPC$ tree-connect boolean.**
 
